@@ -1990,8 +1990,6 @@ function loadPrefs() {
                 parsed.targetScore === 7
                 ? parsed.targetScore
                 : 7,
-            lobbyMulti: Boolean(parsed.lobbyMulti),
-            lobbyTarget: [3, 5, 7, 10, 15, 20].includes(Number(parsed.lobbyTarget)) ? Number(parsed.lobbyTarget) : undefined,
             orientation: parsed.orientation === "landscape" || parsed.orientation === "portrait"
                 ? parsed.orientation
                 : "auto",
@@ -4546,7 +4544,7 @@ function viewBottom() {
 
 function viewModals() {
   let html = "";
-  if (state.modeSetup && state.phase === "start" && !state.incomingInvite) html += viewModeSetupModal();
+  if (state.modeSetup && state.phase === "start") html += viewModeSetupModal();
   if (state.showOnlineModal) html += state.phase === "waiting" && state.roomMeta ? viewWaiting() : viewLobby();
   if (state.phase === "paused" || (state.mode === "online" && state.onlineMenuOpen)) html += viewPause();
   if (state.phase === "gameover" && state.gameOver) html += state.spectating ? viewWatchResult() : viewGameOver();
@@ -4607,14 +4605,11 @@ function viewWaiting() {
 
 /* ---------- OnlineModal：大廳 ---------- */
 function freshLobby() {
-  const savedMulti = Boolean(state.prefs.lobbyMulti);
   return {
     name: state.prefs.playerName === "PLAYER 1" ? "" : state.prefs.playerName,
-    targetScore: targetOptionsFor(savedMulti).includes(state.prefs.lobbyTarget)
-      ? state.prefs.lobbyTarget
-      : savedMulti ? 15 : TARGET_SCORE_OPTIONS.includes(state.prefs.targetScore) ? state.prefs.targetScore : 7,
+    targetScore: state.prefs.targetScore,
     isPublic: true,
-    multiBall: savedMulti,
+    multiBall: false,
     rooms: [],
     loading: false,
     busy: null,
@@ -5980,6 +5975,9 @@ function hostHello(link, d) {
   if (!returning) {
     room.guestName = cleanName(d?.name) || "P2";
     room.guestToken = token;
+    // 對手已實際加入房間（無論透過邀請或連結）：立即清除待處理邀請，
+    // 避免 15 秒邀請逾時計時器把對戰中的房主踢回大廳
+    clearInviteOut(true);
     startCountdown();
     if (net.transport === "peer") saveRoomSession(null);
     state.lobby = null;
@@ -6012,7 +6010,6 @@ function hostGuestGone(intentional) {
 }
 function openHostRoom({ name, target, isPublic, code, multi = false }) {
   activeMulti = Boolean(multi);
-  world = createWorld(1);
   net.name = name;
   net.code = code;
   net.room = {
@@ -6287,7 +6284,6 @@ function enterGuestRoom({ code, name, token, peer, link, pc = null, transport, d
   net.pc = pc;
   state.mode = "online";
   state.viewerSeat = 2;
-  activeMulti = Boolean(data && data.meta && data.meta.multi);
   state.gameOver = null;
   state.goalBanner = null;
   state.onlineMenuOpen = false;
@@ -6677,7 +6673,6 @@ function enterSpectate(peer, link, token, data) {
   n.spectator = true;
   n.seat = 0;
   n.token = token;
-  activeMulti = Boolean(data && data.meta && data.meta.multi);
   n.roster = data.roster || null;
   n.peer = peer;
   n.link = link;
@@ -7183,7 +7178,7 @@ async function manualCreateOffer() {
     const link = makeChannelLink(events, game);
     link.onmessage = (msg) => net === n && hostOnMessage(link, msg);
     link.onclose = () => net === n && n.link === link && hostGuestGone(false);
-    openHostRoom({ name, target, isPublic: false, code: "P2P" });
+    openHostRoom({ name, target, isPublic: false, code: "P2P", multi: Boolean(state.lobby && state.lobby.multiBall) });
     n.link = link;
   };
   events.onopen = onOpen;
@@ -7282,9 +7277,6 @@ const ACTIONS = {
   "open-roster": () => {
     sound.unlock();
     sound.playUiClick(680);
-    if (state.showOnlineModal && state.lobby) {
-      updatePrefs({ lobbyMulti: state.lobby.multiBall, lobbyTarget: state.lobby.targetScore });
-    }
     state.showRoster = true;
     state.showStats = false;
     render();
@@ -7407,9 +7399,7 @@ const ACTIONS = {
   },
   "close-online": () => userCloseLobby(),
   "lobby-target": (arg) => {
-    const sc = Number(arg);
-    state.lobby.targetScore = sc;
-    updatePrefs({ lobbyTarget: sc, targetScore: TARGET_SCORE_OPTIONS.includes(sc) ? sc : state.prefs.targetScore });
+    state.lobby.targetScore = Number(arg);
     render();
   },
   "lobby-multi": () => {
@@ -7417,7 +7407,6 @@ const ACTIONS = {
     if (!lb) return;
     lb.multiBall = !lb.multiBall;
     lb.targetScore = lb.multiBall ? 15 : TARGET_SCORE_OPTIONS.includes(lb.targetScore) ? lb.targetScore : 7;
-    updatePrefs({ lobbyMulti: lb.multiBall, lobbyTarget: lb.targetScore });
     render();
   },
   "toggle-public": () => {
@@ -7592,11 +7581,11 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 window.addEventListener("pagehide", () => {
-  // 關閉／切離頁面時立即把自己從在線名單移除（onDisconnect 為後備）
+  // 關閉／切離頁面時先移除在線名單，保留 onDisconnect 作為失敗時後備
   if (CLOUD.uid && CLOUD.onlineRef) {
     try {
-      CLOUD.onlineRef.onDisconnect().cancel();
       CLOUD.onlineRef.remove();
+      // 不在 remove 完成前取消 onDisconnect，避免 remove 失敗時留下孤兒節點
     } catch (err) { console.warn(err); }
   }
   if (!net) return;
@@ -7906,6 +7895,7 @@ const CLOUD = {
   uid: null, name: "", photo: "", email: "",
   stats: null, roster: {},
   connected: false, presenceRef: null, onlineRef: null, presenceCb: null, lastPresence: "",
+  offlineUids: new Set(),
   mutedUsers: {}, dnd: false, muteRef: null, muteCb: null,
   statsRef: null, statsCb: null, rosterRef: null, rosterCb: null, inviteRef: null, inviteCb: null,
   recorded: new Set(),
@@ -8009,8 +7999,10 @@ function cloudHandleSignedIn(user) {
 }
 
 function cloudHandleSignedOut() {
-  const had = Boolean(CLOUD.uid);
-  cloudStopPresence();
+  const previousUid = String(CLOUD.uid || "");
+  const had = Boolean(previousUid);
+  if (had) CLOUD.offlineUids.add(previousUid);
+  cloudStopPresence(true);
   clearInviteOut(true);
   if (CLOUD.inviteRef && CLOUD.inviteCb) { try { CLOUD.inviteRef.off("value", CLOUD.inviteCb); } catch {} }
   if (CLOUD.statsRef && CLOUD.statsCb) { try { CLOUD.statsRef.off("value", CLOUD.statsCb); } catch {} }
@@ -8034,21 +8026,22 @@ function cloudHandleSignedOut() {
   render();
 }
 
+/* 登出時在 Firebase Auth token 仍有效時先移除在線狀態，確保其他玩家立即看到下線 */
 async function cloudSignOut() {
   sound.unlock();
   sound.playUiClick(520);
   if (!CLOUD.auth) return;
-  if (CLOUD.uid) {
-    // 先以登入身分把自己從在線名單移除（此時 Firebase 規則才允許寫入），再執行登出
-    cloudDetachPresenceWatcher();
-    await cloudRemoveOnlineEntry();
+  const uid = String(CLOUD.uid || "");
+  if (uid) CLOUD.offlineUids.add(uid);
+  const removePromise = cloudStopPresence(true);
+  // 給予短暫超時上限，避免網路不穩時卡住登出流程
+  if (removePromise && typeof removePromise.then === "function") {
+    await Promise.race([removePromise.catch((err) => console.warn(err)), new Promise((r) => setTimeout(r, 1200))]);
   }
   try {
     await Promise.resolve(CLOUD.auth.signOut());
-  } catch (err) {
-    console.warn(err);
-    if (CLOUD.uid) cloudStartPresence(CLOUD.uid); // 登出失敗時恢復在線狀態
-  }
+  } catch (err) { console.warn(err); }
+  render();
 }
 
 function cloudOpenLogin() {
@@ -8169,19 +8162,9 @@ function cloudComputeStatus() {
   return "idle";
 }
 
-function cloudDetachPresenceWatcher() {
-  if (CLOUD.presenceRef && CLOUD.presenceCb) {
-    try { CLOUD.presenceRef.off("value", CLOUD.presenceCb); } catch {}
-  }
-  CLOUD.presenceRef = null;
-  CLOUD.presenceCb = null;
-  CLOUD.connected = false;
-  CLOUD.lastPresence = "";
-}
-
 function cloudStartPresence(uid) {
-  // 只解除舊監聽、不在此刪除節點，避免重新登入時與新的寫入競速
-  cloudDetachPresenceWatcher();
+  cloudStopPresence(false);
+  CLOUD.offlineUids.delete(uid);
   const connectedRef = CLOUD.db.ref(".info/connected");
   const onlineRef = CLOUD.db.ref("online/" + uid);
   CLOUD.onlineRef = onlineRef;
@@ -8200,27 +8183,46 @@ function cloudStartPresence(uid) {
   });
 }
 
-/* 把自己從在線名單移除。必須在「仍持有登入權杖」時送出，
-   否則 Firebase 規則會拒絕寫入，名單上就會殘留已登出的帳號 */
-function cloudRemoveOnlineEntry() {
-  const onlineRef = CLOUD.onlineRef;
-  CLOUD.onlineRef = null;
-  if (!onlineRef) return Promise.resolve(true);
-  let removal;
-  try { removal = Promise.resolve(onlineRef.remove()).then(() => true).catch(() => false); } catch { removal = Promise.resolve(false); }
-  const timeout = new Promise((resolve) => setTimeout(() => resolve(false), 1500));
-  return Promise.race([removal, timeout]).then((ok) => {
-    // 只有確定移除成功才取消 onDisconnect；若移除失敗（例如離線），保留它讓連線中斷時仍能自動清理
-    if (ok) {
-      try { Promise.resolve(onlineRef.onDisconnect().cancel()).catch(() => null); } catch {}
-    }
-    return ok;
-  });
-}
+function cloudStopPresence(markOffline = false) {
+  if (CLOUD.presenceRef && CLOUD.presenceCb) {
+    try { CLOUD.presenceRef.off("value", CLOUD.presenceCb); } catch {}
+  }
+  CLOUD.presenceRef = null;
+  CLOUD.presenceCb = null;
 
-function cloudStopPresence() {
-  cloudDetachPresenceWatcher();
-  return cloudRemoveOnlineEntry();
+  const oldRef = CLOUD.onlineRef;
+  const oldUid = String((oldRef && oldRef.key) || CLOUD.uid || "");
+  if (markOffline && oldUid) CLOUD.offlineUids.add(oldUid);
+
+  CLOUD.onlineRef = null;
+  CLOUD.connected = false;
+  CLOUD.lastPresence = "";
+  if (!oldRef) return Promise.resolve();
+
+  // 先移除在線節點，成功後才取消 onDisconnect；若移除失敗則保留 onDisconnect 作為斷線後備
+  let removePromise;
+  try {
+    const maybePromise = oldRef.remove();
+    removePromise = maybePromise && typeof maybePromise.then === "function"
+      ? maybePromise
+      : Promise.resolve();
+  } catch (err) {
+    console.warn(err);
+    removePromise = Promise.reject(err);
+  }
+
+  return removePromise
+    .then(() => {
+      try { oldRef.onDisconnect().cancel(); } catch {}
+    })
+    .catch((err) => {
+      console.warn("移除在線狀態失敗，保留 onDisconnect 後備：", err);
+      if (oldUid) CLOUD.offlineUids.add(oldUid);
+      // 網路短暫抖動時重試一次（在 signOut 前後皆有機會補清）
+      setTimeout(() => {
+        try { oldRef.remove().catch(() => {}); } catch {}
+      }, 600);
+    });
 }
 
 function cloudSyncPresence() {
@@ -8259,9 +8261,11 @@ function cloudWatchRoster() {
 
 function rosterList() {
   const rank = { idle: 0, playing: 1, watching: 2 };
-  return Object.keys(CLOUD.roster)
+  return Object.keys(CLOUD.roster || {})
+    .filter((uid) => !CLOUD.offlineUids.has(uid))
     .map((uid) => {
-      const raw = CLOUD.roster[uid] || {};
+      const raw = CLOUD.roster[uid];
+      if (!raw || typeof raw !== "object" || !raw.name) return null;
       const status = raw.status === "playing" || raw.status === "watching" ? raw.status : "idle";
       return {
         uid,
@@ -8271,6 +8275,7 @@ function rosterList() {
         isSelf: uid === CLOUD.uid,
       };
     })
+    .filter(Boolean)
     .sort((a, b) => (a.isSelf ? 1 : 0) - (b.isSelf ? 1 : 0) || (rank[a.status] ?? 9) - (rank[b.status] ?? 9) || a.name.localeCompare(b.name));
 }
 
@@ -8435,14 +8440,12 @@ async function invitePlayer(toUid) {
   state.rosterBusy = toUid;
   render();
   const name = myCloudName();
-  // 優先讀取目前線上大廳設定（state.lobby），其次上次大廳設定，最後一般設定
-  const lb = state.lobby || state.prefs;
-  const multi = Boolean(Object.prototype.hasOwnProperty.call(lb, "multiBall") ? lb.multiBall : lb.lobbyMulti);
-  const rawTarget = Number(lb.targetScore ?? lb.lobbyTarget);
-  const target = targetOptionsFor(multi).includes(rawTarget)
-    ? rawTarget
-    : multi ? 15 : TARGET_SCORE_OPTIONS.includes(rawTarget) ? rawTarget : 7;
-  const res = await createRoom({ name, target, isPublic: false, multi });
+  // 邀請對戰依「連線大廳」目前設定的目標分數與多球開關建房；
+  // 大廳未開啟時退回落偏好分數（單球）。
+  const lb = state.lobby;
+  const inviteTarget = lb ? num(lb.targetScore, state.prefs.targetScore) : state.prefs.targetScore;
+  const inviteMulti = Boolean(lb && lb.multiBall);
+  const res = await createRoom({ name, target: inviteTarget, isPublic: false, multi: inviteMulti });
   state.rosterBusy = "";
   if (!res || !res.ok || !net || !net.room) {
     showToast(errorText((res && res.error) || "generic"), 3400);
@@ -8452,7 +8455,7 @@ async function invitePlayer(toUid) {
   const id = randomToken();
   state.inviteOut = { toUid, toName: row.name, id, code, at: Date.now() };
   state.showRoster = false;
-  writeInvite(toUid, { id, fromUid: CLOUD.uid, fromName: name, roomCode: code, targetScore: net.room.targetScore, multi: Boolean(net.room.multi), ts: Date.now(), status: "pending" });
+  writeInvite(toUid, { id, fromUid: CLOUD.uid, fromName: name, roomCode: code, targetScore: net.room.targetScore, ts: Date.now(), status: "pending" });
   watchOutgoingInvite(toUid, id, row.name);
   sound.playInviteSent();
   inviteOutTimer = setTimeout(() => {
@@ -8512,7 +8515,7 @@ function cloudWatchInvites(uid) {
       showToast(ct().inviteBusy.replace("{name}", cleanName(inv.fromName) || "Player"), 3800);
       return;
     }
-    state.incomingInvite = { id: inv.id, fromUid: inv.fromUid, fromName: cleanName(inv.fromName) || "Player", roomCode: String(inv.roomCode || ""), targetScore: num(inv.targetScore, inv.multi ? 15 : 7), multi: Boolean(inv.multi), ts: num(inv.ts) };
+    state.incomingInvite = { id: inv.id, fromUid: inv.fromUid, fromName: cleanName(inv.fromName) || "Player", roomCode: String(inv.roomCode || ""), targetScore: num(inv.targetScore, 7), ts: num(inv.ts) };
     sound.unlock();
     sound.playInvite();
     render();
@@ -8754,7 +8757,6 @@ function viewRosterModal() {
 /* ---------- 畫面：收到對戰邀請 ---------- */
 function viewInviteModal() {
   const x = ct();
-  const c = tr();
   const inv = state.incomingInvite;
   if (!inv) return "";
   const busy = state.cloudBusy === "accept";
@@ -8763,7 +8765,6 @@ function viewInviteModal() {
     <div style="font-size:34px;line-height:1">⚔️</div>
     <div class="cloud-h" style="margin-top:8px;font-size:18px" data-testid="invite-title">${esc(x.inviteTitle.replace("{name}", inv.fromName))}</div>
     <p class="cloud-sub" style="margin-top:6px">${esc(inv.roomCode ? x.inviteDesc : x.inviteExpired)}</p>
-    <div class="mt-2 flex items-center justify-center gap-2 text-xs font-semibold text-amber-200">${esc(c.targetScore)} ${num(inv.targetScore, inv.multi ? 15 : 7)}${c.goalsUnit}${inv.multi ? ` · ${esc(c.multiBadge || "🔥 多球")}` : ""}</div>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-top:16px">
       <button type="button" class="btn-primary-cobalt" style="height:44px;border-radius:13px;font-size:14px;font-weight:800;color:#fff;cursor:pointer" data-action="invite-accept" data-testid="invite-accept-btn" ${busy ? "disabled" : ""}>${esc(busy ? x.inviteJoining : `✅ ${x.accept}`)}</button>
       <button type="button" class="cloud-strip" style="margin-top:0;height:44px;border-radius:13px;font-size:14px;font-weight:800" data-action="invite-reject" data-testid="invite-reject-btn" ${busy ? "disabled" : ""}>${esc(`✖ ${x.reject}`)}</button>

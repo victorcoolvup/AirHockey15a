@@ -4590,7 +4590,7 @@ function viewWaiting() {
       <span class="${chip}" data-testid="waiting-room-type">${esc(isPrivate ? c.privateRoom : c.publicRoom)}</span>${meta.multi ? `<span class="${chip}" data-testid="waiting-room-multi">🔥 多球大混戰</span>` : ""}
     </div>
     ${viewInviteWaiting(meta)}
-    ${CLOUD.uid ? viewOnlineStrip() : ""}
+    ${viewOnlineStrip()}
     <div class="mt-4 rounded-2xl border border-emerald-400/30 bg-slate-950/75 px-4 py-4">
       <div class="text-[11px] font-semibold uppercase tracking-[0.2em] text-slate-400">${esc(c.roomCode)}</div>
       <div class="mt-1 font-mono text-4xl font-extrabold tracking-[0.28em] text-white pl-[0.28em]" data-testid="waiting-room-code">${esc(meta.code)}</div>
@@ -7274,7 +7274,6 @@ const ACTIONS = {
   "open-roster": () => {
     sound.unlock();
     sound.playUiClick(680);
-    if (!CLOUD.uid) return cloudOpenLogin();
     state.showRoster = true;
     state.showStats = false;
     render();
@@ -7732,7 +7731,10 @@ const CLOUD_TEXT = {
     rosterTitle: "在線玩家名單",
     rosterHint: "點擊 🟢 大廳閒置中的玩家即可邀請對戰；接受後會直接開私人房間。",
     rosterEmpty: "目前沒有其他在線玩家。朋友登入後就會出現在這裡。",
-    rosterNeedLogin: "登入後即可查看在線玩家名單並邀請對戰",
+    rosterNeedLogin: "訪客可檢視在線名單；登入後可邀請對戰",
+    loginRequiredInvite: "請先登入帳號即可邀請玩家對戰",
+    guestRosterHint: "訪客模式：可檢視在線玩家名單；邀請對戰與噤聲需先登入帳號",
+    guestViewOnly: "訪客檢視模式",
     rosterStrip: "在線玩家名單",
     idleCount: "{n} 人閒置中",
     signOut: "登出",
@@ -7819,7 +7821,10 @@ const CLOUD_TEXT = {
     rosterTitle: "Online players",
     rosterHint: "Tap a player who is 🟢 idle in the lobby to invite them. They join a private P2P room when they accept.",
     rosterEmpty: "No other players online yet. Friends show up here once they sign in.",
-    rosterNeedLogin: "Sign in to see online players and invite them",
+    rosterNeedLogin: "Guests can view the online list; sign in to invite players",
+    loginRequiredInvite: "Please sign in to invite players to a match",
+    guestRosterHint: "Guest view: you can see the online list; inviting and muting require sign-in",
+    guestViewOnly: "Guest view",
     rosterStrip: "Online players",
     idleCount: "{n} idle",
     signOut: "Sign out",
@@ -7933,6 +7938,8 @@ function initFirebase() {
     CLOUD.auth = window.firebase.auth();
     CLOUD.db = window.firebase.database();
     CLOUD.ready = true;
+    // 未登入訪客亦可即時檢視在線名單（僅監聽，不登記上線）
+    cloudWatchRoster();
   } catch (err) {
     console.warn("firebase init failed", err);
     CLOUD.failed = true;
@@ -7993,20 +8000,18 @@ function cloudHandleSignedOut() {
   clearInviteOut(true);
   if (CLOUD.inviteRef && CLOUD.inviteCb) { try { CLOUD.inviteRef.off("value", CLOUD.inviteCb); } catch {} }
   if (CLOUD.statsRef && CLOUD.statsCb) { try { CLOUD.statsRef.off("value", CLOUD.statsCb); } catch {} }
-  if (CLOUD.rosterRef && CLOUD.rosterCb) { try { CLOUD.rosterRef.off("value", CLOUD.rosterCb); } catch {} }
-  CLOUD.inviteRef = CLOUD.inviteCb = CLOUD.statsRef = CLOUD.statsCb = CLOUD.rosterRef = CLOUD.rosterCb = null;
+  // 保留在線名單監聽與資料，讓登出後的訪客仍可檢視名單（僅停用邀請／噤聲）
+  CLOUD.inviteRef = CLOUD.inviteCb = CLOUD.statsRef = CLOUD.statsCb = null;
   CLOUD.uid = "";
   CLOUD.name = "";
   CLOUD.photo = "";
   CLOUD.email = "";
   CLOUD.stats = null;
-  CLOUD.roster = {};
   CLOUD.mutedUsers = {};
   CLOUD.dnd = false;
   CLOUD.muteRef = CLOUD.muteCb = null;
   CLOUD.recorded = new Set();
   state.showStats = false;
-  state.showRoster = false;
   state.incomingInvite = null;
   state.inviteOut = null;
   if (had) showToast(ct().signOutDone, 3200);
@@ -8015,11 +8020,21 @@ function cloudHandleSignedOut() {
   render();
 }
 
-function cloudSignOut() {
+async function cloudSignOut() {
   sound.unlock();
   sound.playUiClick(520);
   if (!CLOUD.auth) return;
-  Promise.resolve(CLOUD.auth.signOut()).catch((err) => console.warn(err));
+  if (CLOUD.uid) {
+    // 先以登入身分把自己從在線名單移除（此時 Firebase 規則才允許寫入），再執行登出
+    cloudDetachPresenceWatcher();
+    await cloudRemoveOnlineEntry();
+  }
+  try {
+    await Promise.resolve(CLOUD.auth.signOut());
+  } catch (err) {
+    console.warn(err);
+    if (CLOUD.uid) cloudStartPresence(CLOUD.uid); // 登出失敗時恢復在線狀態
+  }
 }
 
 function cloudOpenLogin() {
@@ -8074,7 +8089,11 @@ function cloudWatchMuted(uid) {
 }
 
 function muteUser(uid, name) {
-  if (!CLOUD.uid || !uid || uid === CLOUD.uid) return;
+  if (!CLOUD.uid) {
+    showToast(ct().loginRequiredInvite, 3200);
+    return cloudOpenLogin();
+  }
+  if (!uid || uid === CLOUD.uid) return;
   const displayName = cleanName(name) || "Player";
   try {
     CLOUD.db.ref("users/" + CLOUD.uid + "/mutedUsers/" + uid).set({
@@ -8093,7 +8112,11 @@ function muteUser(uid, name) {
 }
 
 function unmuteUser(uid) {
-  if (!CLOUD.uid || !uid) return;
+  if (!CLOUD.uid) {
+    showToast(ct().loginRequiredInvite, 3200);
+    return cloudOpenLogin();
+  }
+  if (!uid) return;
   const name = CLOUD.mutedUsers?.[uid]?.name || (rosterList().find((r) => r.uid === uid)?.name) || "Player";
   try {
     CLOUD.db.ref("users/" + CLOUD.uid + "/mutedUsers/" + uid).remove();
@@ -8107,6 +8130,10 @@ function unmuteUser(uid) {
 }
 
 function toggleDnd() {
+  if (!CLOUD.uid) {
+    showToast(ct().loginRequiredInvite, 3200);
+    return cloudOpenLogin();
+  }
   CLOUD.dnd = !CLOUD.dnd;
   if (CLOUD.dnd && state.incomingInvite) {
     state.incomingInvite = null;
@@ -8128,8 +8155,19 @@ function cloudComputeStatus() {
   return "idle";
 }
 
+function cloudDetachPresenceWatcher() {
+  if (CLOUD.presenceRef && CLOUD.presenceCb) {
+    try { CLOUD.presenceRef.off("value", CLOUD.presenceCb); } catch {}
+  }
+  CLOUD.presenceRef = null;
+  CLOUD.presenceCb = null;
+  CLOUD.connected = false;
+  CLOUD.lastPresence = "";
+}
+
 function cloudStartPresence(uid) {
-  cloudStopPresence();
+  // 只解除舊監聽、不在此刪除節點，避免重新登入時與新的寫入競速
+  cloudDetachPresenceWatcher();
   const connectedRef = CLOUD.db.ref(".info/connected");
   const onlineRef = CLOUD.db.ref("online/" + uid);
   CLOUD.onlineRef = onlineRef;
@@ -8148,19 +8186,27 @@ function cloudStartPresence(uid) {
   });
 }
 
-function cloudStopPresence() {
-  if (CLOUD.presenceRef && CLOUD.presenceCb) {
-    try { CLOUD.presenceRef.off("value", CLOUD.presenceCb); } catch {}
-  }
-  CLOUD.presenceRef = null;
-  CLOUD.presenceCb = null;
-  if (CLOUD.onlineRef) {
-    try { CLOUD.onlineRef.onDisconnect().cancel(); } catch {}
-    try { CLOUD.onlineRef.remove(); } catch {}
-  }
+/* 把自己從在線名單移除。必須在「仍持有登入權杖」時送出，
+   否則 Firebase 規則會拒絕寫入，名單上就會殘留已登出的帳號 */
+function cloudRemoveOnlineEntry() {
+  const onlineRef = CLOUD.onlineRef;
   CLOUD.onlineRef = null;
-  CLOUD.connected = false;
-  CLOUD.lastPresence = "";
+  if (!onlineRef) return Promise.resolve(true);
+  let removal;
+  try { removal = Promise.resolve(onlineRef.remove()).then(() => true).catch(() => false); } catch { removal = Promise.resolve(false); }
+  const timeout = new Promise((resolve) => setTimeout(() => resolve(false), 1500));
+  return Promise.race([removal, timeout]).then((ok) => {
+    // 只有確定移除成功才取消 onDisconnect；若移除失敗（例如離線），保留它讓連線中斷時仍能自動清理
+    if (ok) {
+      try { Promise.resolve(onlineRef.onDisconnect().cancel()).catch(() => null); } catch {}
+    }
+    return ok;
+  });
+}
+
+function cloudStopPresence() {
+  cloudDetachPresenceWatcher();
+  return cloudRemoveOnlineEntry();
 }
 
 function cloudSyncPresence() {
@@ -8360,8 +8406,12 @@ function exitInviteWaiting(msg) {
 async function invitePlayer(toUid) {
   sound.unlock();
   const x = ct();
+  if (!CLOUD.uid) {
+    showToast(x.loginRequiredInvite, 3200);
+    return cloudOpenLogin();
+  }
   const row = rosterList().find((r) => r.uid === toUid);
-  if (!row || !CLOUD.uid) return;
+  if (!row) return;
   if (row.isSelf) return showToast(x.cannotInviteSelf, 2500);
   if (row.status !== "idle") { showToast(x.notIdleInvite || x.busyCannotInvite, 2800); return; }
   if (isMuted(toUid)) { showToast(x.mutedCannotInvite.replace("{name}", row.name), 3000); return; }
@@ -8524,18 +8574,18 @@ function viewAccount(inMatch = false) {
       `<button type="button" class="acct-btn" data-action="sign-out" data-testid="sign-out-btn" title="${esc(x.signOut)}" aria-label="${esc(x.signOut)}">🚪<span class="acct-btn-label">${esc(x.signOutShort)}</span></button>` +
       `</div>`;
   }
-  if (inMatch) return "";
-  return `<button data-key="login" type="button" data-action="open-login" data-testid="login-btn" class="glass-pill acct-login" aria-label="${esc(x.loginBtn)}">👤 <span class="acct-login-full">${esc(x.loginBtn)}</span><span class="acct-login-short">${esc(x.loginShort)}</span></button>`;
+  const counts = rosterCounts();
+  const rosterBtn = `<button type="button" class="acct-btn" data-action="open-roster" data-testid="open-roster-btn" title="${esc(x.roster)}" aria-label="${esc(x.roster)}">👥<span class="acct-roster-count" data-testid="roster-count">${counts.total}</span></button>`;
+  const loginBtn = `<button data-key="login" type="button" data-action="open-login" data-testid="login-btn" class="glass-pill acct-login" aria-label="${esc(x.loginBtn)}">👤 <span class="acct-login-full">${esc(x.loginBtn)}</span><span class="acct-login-short">${esc(x.loginShort)}</span></button>`;
+  if (inMatch) return `<div data-key="acct" class="acct-bar in-match" data-testid="acct-bar">${rosterBtn}</div>`;
+  return `<div data-key="acct" class="acct-bar" data-testid="acct-bar">${rosterBtn}${loginBtn}</div>`;
 }
 
 /* 大廳彈窗裡的在線名單入口 */
 function viewOnlineStrip() {
   const x = ct();
-  if (CLOUD.uid) {
-    const c = rosterCounts();
-    return `<button type="button" data-key="lobby-roster" data-action="open-roster" data-testid="lobby-roster-btn" class="cloud-strip">👥 ${esc(x.rosterStrip)} (${c.total}) · ${esc(x.idleCount.replace("{n}", c.idle))}</button>`;
-  }
-  return `<button type="button" data-key="lobby-login" data-action="open-login" data-testid="lobby-login-btn" class="cloud-strip">👤 ${esc(x.rosterNeedLogin)}</button>`;
+  const c = rosterCounts();
+  return `<button type="button" data-key="lobby-roster" data-action="open-roster" data-testid="lobby-roster-btn" class="cloud-strip">👥 ${esc(x.rosterStrip)} (${c.total}) · ${esc(x.idleCount.replace("{n}", c.idle))}</button>`;
 }
 
 /* 結算畫面的雲端狀態列 */
@@ -8618,12 +8668,16 @@ function viewStatsModal() {
 /* ---------- 畫面：PTT 風格在線玩家名單 ---------- */
 function viewRosterModal() {
   const x = ct();
+  const isGuest = !CLOUD.uid;
   const rows = rosterList();
   const counts = rosterCounts();
   const mutedEntries = Object.values(CLOUD.mutedUsers || {}).sort((a, b) => (b.ts || 0) - (a.ts || 0));
-  const dndBtn = `<button type="button" class="cloud-strip${CLOUD.dnd ? " cloud-note-guest" : ""}" data-action="toggle-dnd" data-testid="dnd-toggle" style="margin-top:10px">${CLOUD.dnd ? `🔕 ${esc(x.dndOff)}` : `🔔 ${esc(x.dndLabel)}`}</button>`;
-  const manageBtn = `<button type="button" class="cloud-strip" data-action="toggle-mute-list" data-testid="manage-muted-btn" style="margin-top:8px">🔇 ${esc(x.manageMuted)} (${mutedEntries.length})</button>`;
-  const mutedList = state.showMutedList
+  const guestNotice = isGuest
+    ? `<div data-testid="guest-roster-notice" class="cloud-note cloud-note-guest" role="status">👤 ${esc(x.loginRequiredInvite)} <button type="button" data-action="open-login" data-testid="guest-login-btn" style="border:0;background:rgba(255,255,255,.16);color:#fff;border-radius:8px;padding:3px 10px;font-size:11px;font-weight:800;cursor:pointer;white-space:nowrap">${esc(x.loginShort)}</button></div>`
+    : "";
+  const dndBtn = isGuest ? "" : `<button type="button" class="cloud-strip${CLOUD.dnd ? " cloud-note-guest" : ""}" data-action="toggle-dnd" data-testid="dnd-toggle" style="margin-top:10px">${CLOUD.dnd ? `🔕 ${esc(x.dndOff)}` : `🔔 ${esc(x.dndLabel)}`}</button>`;
+  const manageBtn = isGuest ? "" : `<button type="button" class="cloud-strip" data-action="toggle-mute-list" data-testid="manage-muted-btn" style="margin-top:8px">🔇 ${esc(x.manageMuted)} (${mutedEntries.length})</button>`;
+  const mutedList = !isGuest && state.showMutedList
     ? `<div class="ptt-box" style="margin-top:8px" data-testid="muted-list">
         <div class="ptt-title"><span>${esc(x.manageMuted)}</span><span>${mutedEntries.length}</span></div>
         ${mutedEntries.length ? mutedEntries.map((m) => `<div class="ptt-row"><span class="ptt-push">🔇</span><span class="ptt-main"><span class="ptt-name">${esc(m.name || m.uid)}</span></span><button type="button" class="ptt-invite" data-action="unmute-user" data-arg="${esc(m.uid)}" data-testid="unmute-btn">🔊 ${esc(x.unmute)}</button></div>`).join("") : `<div class="ptt-empty">${esc(x.noMuted)}</div>`}
@@ -8635,13 +8689,17 @@ function viewRosterModal() {
       const busy = state.rosterBusy === r.uid;
       const muted = isMuted(r.uid);
       const canInvite = !r.isSelf && r.status === "idle" && canInvitePlayer(r.uid);
-      const btn = canInvite
-        ? `<button type="button" class="ptt-invite" data-action="invite" data-arg="${esc(r.uid)}" data-testid="invite-btn" ${busy || state.rosterBusy ? "disabled" : ""}>${esc(busy ? x.inviteSending : `⚔️ ${x.invite}`)}</button>`
-        : !r.isSelf && r.status === "idle"
-          ? `<span class="ptt-invite" style="background:rgba(148,163,184,.12);border-color:rgba(148,163,184,.25);color:#94a3b8" data-testid="invite-blocked">${esc(x.cannotInvite)}</span>`
-          : "";
+      const btn = isGuest
+        ? (r.status === "idle"
+            ? `<button type="button" class="ptt-invite" data-action="invite" data-arg="${esc(r.uid)}" data-testid="invite-btn" disabled title="${esc(x.loginRequiredInvite)}">⚔️ ${esc(x.invite)}</button>`
+            : "")
+        : canInvite
+          ? `<button type="button" class="ptt-invite" data-action="invite" data-arg="${esc(r.uid)}" data-testid="invite-btn" ${busy || state.rosterBusy ? "disabled" : ""}>${esc(busy ? x.inviteSending : `⚔️ ${x.invite}`)}</button>`
+          : !r.isSelf && r.status === "idle"
+            ? `<span class="ptt-invite" style="background:rgba(148,163,184,.12);border-color:rgba(148,163,184,.25);color:#94a3b8" data-testid="invite-blocked">${esc(x.cannotInvite)}</span>`
+            : "";
       const muteBtn = !r.isSelf
-        ? `<button type="button" class="ptt-invite" style="background:rgba(148,163,184,.14);border-color:rgba(148,163,184,.25);color:${muted ? "#fcd34d" : "#cbd5e1"}" data-action="${muted ? "unmute-user" : "mute-user"}" data-arg="${esc(r.uid)}" data-name="${esc(r.name)}" data-testid="${muted ? "unmute-row-btn" : "mute-row-btn"}">${muted ? `🔊 ${esc(x.unmute)}` : `🔇 ${esc(x.mute)}`}</button>`
+        ? `<button type="button" class="ptt-invite" style="background:rgba(148,163,184,.14);border-color:rgba(148,163,184,.25);color:${muted ? "#fcd34d" : "#cbd5e1"}" data-action="${muted ? "unmute-user" : "mute-user"}" data-arg="${esc(r.uid)}" data-name="${esc(r.name)}" data-testid="${muted ? "unmute-row-btn" : "mute-row-btn"}" ${isGuest ? "disabled" : ""}>${muted ? `🔊 ${esc(x.unmute)}` : `🔇 ${esc(x.mute)}`}</button>`
         : "";
       return `<div class="ptt-row${r.isSelf ? " me" : ""}" data-testid="roster-row" data-uid="${esc(r.uid)}" data-name="${esc(r.name)}">
         <span class="ptt-push">${esc(r.isSelf ? x.push : "推")}</span>
@@ -8657,7 +8715,8 @@ function viewRosterModal() {
   return `<div data-key="cloud-roster" class="cloud-back" data-testid="roster-modal">
   <div class="glass-panel cloud-card animate-panel-in">
     <div class="cloud-row"><span class="cloud-h">👥 ${esc(x.rosterTitle)} (${counts.total})</span><button type="button" class="cloud-x" data-action="close-roster" data-testid="close-roster-btn" aria-label="Close">×</button></div>
-    <p class="cloud-sub" style="margin-top:6px">${esc(x.rosterHint)}</p>
+    <p class="cloud-sub" style="margin-top:6px">${esc(isGuest ? x.guestRosterHint : x.rosterHint)}</p>
+    ${guestNotice}
     ${dndBtn}
     ${manageBtn}
     ${mutedList}

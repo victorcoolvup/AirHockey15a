@@ -1990,6 +1990,8 @@ function loadPrefs() {
                 parsed.targetScore === 7
                 ? parsed.targetScore
                 : 7,
+            lobbyMulti: Boolean(parsed.lobbyMulti),
+            lobbyTarget: [3, 5, 7, 10, 15, 20].includes(Number(parsed.lobbyTarget)) ? Number(parsed.lobbyTarget) : undefined,
             orientation: parsed.orientation === "landscape" || parsed.orientation === "portrait"
                 ? parsed.orientation
                 : "auto",
@@ -4544,7 +4546,7 @@ function viewBottom() {
 
 function viewModals() {
   let html = "";
-  if (state.modeSetup && state.phase === "start") html += viewModeSetupModal();
+  if (state.modeSetup && state.phase === "start" && !state.incomingInvite) html += viewModeSetupModal();
   if (state.showOnlineModal) html += state.phase === "waiting" && state.roomMeta ? viewWaiting() : viewLobby();
   if (state.phase === "paused" || (state.mode === "online" && state.onlineMenuOpen)) html += viewPause();
   if (state.phase === "gameover" && state.gameOver) html += state.spectating ? viewWatchResult() : viewGameOver();
@@ -4605,11 +4607,14 @@ function viewWaiting() {
 
 /* ---------- OnlineModal：大廳 ---------- */
 function freshLobby() {
+  const savedMulti = Boolean(state.prefs.lobbyMulti);
   return {
     name: state.prefs.playerName === "PLAYER 1" ? "" : state.prefs.playerName,
-    targetScore: state.prefs.targetScore,
+    targetScore: targetOptionsFor(savedMulti).includes(state.prefs.lobbyTarget)
+      ? state.prefs.lobbyTarget
+      : savedMulti ? 15 : TARGET_SCORE_OPTIONS.includes(state.prefs.targetScore) ? state.prefs.targetScore : 7,
     isPublic: true,
-    multiBall: false,
+    multiBall: savedMulti,
     rooms: [],
     loading: false,
     busy: null,
@@ -6007,6 +6012,7 @@ function hostGuestGone(intentional) {
 }
 function openHostRoom({ name, target, isPublic, code, multi = false }) {
   activeMulti = Boolean(multi);
+  world = createWorld(1);
   net.name = name;
   net.code = code;
   net.room = {
@@ -6281,6 +6287,7 @@ function enterGuestRoom({ code, name, token, peer, link, pc = null, transport, d
   net.pc = pc;
   state.mode = "online";
   state.viewerSeat = 2;
+  activeMulti = Boolean(data && data.meta && data.meta.multi);
   state.gameOver = null;
   state.goalBanner = null;
   state.onlineMenuOpen = false;
@@ -6670,6 +6677,7 @@ function enterSpectate(peer, link, token, data) {
   n.spectator = true;
   n.seat = 0;
   n.token = token;
+  activeMulti = Boolean(data && data.meta && data.meta.multi);
   n.roster = data.roster || null;
   n.peer = peer;
   n.link = link;
@@ -7274,6 +7282,9 @@ const ACTIONS = {
   "open-roster": () => {
     sound.unlock();
     sound.playUiClick(680);
+    if (state.showOnlineModal && state.lobby) {
+      updatePrefs({ lobbyMulti: state.lobby.multiBall, lobbyTarget: state.lobby.targetScore });
+    }
     state.showRoster = true;
     state.showStats = false;
     render();
@@ -7396,7 +7407,9 @@ const ACTIONS = {
   },
   "close-online": () => userCloseLobby(),
   "lobby-target": (arg) => {
-    state.lobby.targetScore = Number(arg);
+    const sc = Number(arg);
+    state.lobby.targetScore = sc;
+    updatePrefs({ lobbyTarget: sc, targetScore: TARGET_SCORE_OPTIONS.includes(sc) ? sc : state.prefs.targetScore });
     render();
   },
   "lobby-multi": () => {
@@ -7404,6 +7417,7 @@ const ACTIONS = {
     if (!lb) return;
     lb.multiBall = !lb.multiBall;
     lb.targetScore = lb.multiBall ? 15 : TARGET_SCORE_OPTIONS.includes(lb.targetScore) ? lb.targetScore : 7;
+    updatePrefs({ lobbyMulti: lb.multiBall, lobbyTarget: lb.targetScore });
     render();
   },
   "toggle-public": () => {
@@ -8421,7 +8435,14 @@ async function invitePlayer(toUid) {
   state.rosterBusy = toUid;
   render();
   const name = myCloudName();
-  const res = await createRoom({ name, target: state.prefs.targetScore, isPublic: false });
+  // 優先讀取目前線上大廳設定（state.lobby），其次上次大廳設定，最後一般設定
+  const lb = state.lobby || state.prefs;
+  const multi = Boolean(Object.prototype.hasOwnProperty.call(lb, "multiBall") ? lb.multiBall : lb.lobbyMulti);
+  const rawTarget = Number(lb.targetScore ?? lb.lobbyTarget);
+  const target = targetOptionsFor(multi).includes(rawTarget)
+    ? rawTarget
+    : multi ? 15 : TARGET_SCORE_OPTIONS.includes(rawTarget) ? rawTarget : 7;
+  const res = await createRoom({ name, target, isPublic: false, multi });
   state.rosterBusy = "";
   if (!res || !res.ok || !net || !net.room) {
     showToast(errorText((res && res.error) || "generic"), 3400);
@@ -8431,7 +8452,7 @@ async function invitePlayer(toUid) {
   const id = randomToken();
   state.inviteOut = { toUid, toName: row.name, id, code, at: Date.now() };
   state.showRoster = false;
-  writeInvite(toUid, { id, fromUid: CLOUD.uid, fromName: name, roomCode: code, targetScore: net.room.targetScore, ts: Date.now(), status: "pending" });
+  writeInvite(toUid, { id, fromUid: CLOUD.uid, fromName: name, roomCode: code, targetScore: net.room.targetScore, multi: Boolean(net.room.multi), ts: Date.now(), status: "pending" });
   watchOutgoingInvite(toUid, id, row.name);
   sound.playInviteSent();
   inviteOutTimer = setTimeout(() => {
@@ -8491,7 +8512,7 @@ function cloudWatchInvites(uid) {
       showToast(ct().inviteBusy.replace("{name}", cleanName(inv.fromName) || "Player"), 3800);
       return;
     }
-    state.incomingInvite = { id: inv.id, fromUid: inv.fromUid, fromName: cleanName(inv.fromName) || "Player", roomCode: String(inv.roomCode || ""), targetScore: num(inv.targetScore, 7), ts: num(inv.ts) };
+    state.incomingInvite = { id: inv.id, fromUid: inv.fromUid, fromName: cleanName(inv.fromName) || "Player", roomCode: String(inv.roomCode || ""), targetScore: num(inv.targetScore, inv.multi ? 15 : 7), multi: Boolean(inv.multi), ts: num(inv.ts) };
     sound.unlock();
     sound.playInvite();
     render();
@@ -8733,6 +8754,7 @@ function viewRosterModal() {
 /* ---------- 畫面：收到對戰邀請 ---------- */
 function viewInviteModal() {
   const x = ct();
+  const c = tr();
   const inv = state.incomingInvite;
   if (!inv) return "";
   const busy = state.cloudBusy === "accept";
@@ -8741,6 +8763,7 @@ function viewInviteModal() {
     <div style="font-size:34px;line-height:1">⚔️</div>
     <div class="cloud-h" style="margin-top:8px;font-size:18px" data-testid="invite-title">${esc(x.inviteTitle.replace("{name}", inv.fromName))}</div>
     <p class="cloud-sub" style="margin-top:6px">${esc(inv.roomCode ? x.inviteDesc : x.inviteExpired)}</p>
+    <div class="mt-2 flex items-center justify-center gap-2 text-xs font-semibold text-amber-200">${esc(c.targetScore)} ${num(inv.targetScore, inv.multi ? 15 : 7)}${c.goalsUnit}${inv.multi ? ` · ${esc(c.multiBadge || "🔥 多球")}` : ""}</div>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-top:16px">
       <button type="button" class="btn-primary-cobalt" style="height:44px;border-radius:13px;font-size:14px;font-weight:800;color:#fff;cursor:pointer" data-action="invite-accept" data-testid="invite-accept-btn" ${busy ? "disabled" : ""}>${esc(busy ? x.inviteJoining : `✅ ${x.accept}`)}</button>
       <button type="button" class="cloud-strip" style="margin-top:0;height:44px;border-radius:13px;font-size:14px;font-weight:800" data-action="invite-reject" data-testid="invite-reject-btn" ${busy ? "disabled" : ""}>${esc(`✖ ${x.reject}`)}</button>

@@ -253,19 +253,19 @@ const FIXED_DT = 1 / 120;
 const MAX_FRAME_DT = 0.05;
 const MAX_PUCK_SPEED = 2350;
 const MIN_PUCK_SPEED = 6;
-const MAX_MALLET_SPEED = 2800;
+const MAX_MALLET_SPEED = 12000; // 球拍追蹤速度上限：足以單幀跟上玩家手速（碰撞由子步進連續處理，不會穿球）
 const MAX_MALLET_STRIKE_SPEED = 1250; // 球拍推擠球體的等效速度上限（讓慢推、中擊、重扣力道區分明顯）
 const PUCK_DAMPING_PER_SEC = 0.86; // crisp low-friction air cushion
 const WALL_RESTITUTION = 0.92;
 const POST_RESTITUTION = 0.88;
 const MALLET_RESTITUTION = 0.88;
 const POWER_SHOT_SPEED = 1320;
-const MAX_SUBSTEP_REL_DIST = 10; // 每子步「球相對於球拍」最大位移（小於碰撞弦長，數學上保證絕不穿球）
+const MAX_SUBSTEP_REL_DIST = 6; // 每子步「球相對於球拍」最大位移：遠小於碰撞半徑（PUCK_R + MALLET_R），球拍與球之間不可能跳過 // 每子步「球相對於球拍」最大位移（小於碰撞弦長，數學上保證絕不穿球）
 const SPEED_TO_KMH = 0.104;
 // Keyboard control tuning
-const KEY_MAX_SPEED = 1620;
-const KEY_ACCEL = 22000;
-const KEY_DECEL = 18000;
+const KEY_MAX_SPEED = 2200;
+const KEY_ACCEL = 40000;
+const KEY_DECEL = 30000;
 const DASH_SPEED = 2650;
 const DASH_DURATION = 0.11;
 const DASH_COOLDOWN = 0.78;
@@ -994,7 +994,7 @@ function integrateMotion(world, m1Move, m2Move, dt, antiStuck, events) {
   let t = 0;
   let goalScorer = null;
   let guard = 0;
-  while (t < dt - 1e-7 && guard < 320 && !goalScorer && !world.matchWinner) {
+  while (t < dt - 1e-7 && guard < 2000 && !goalScorer && !world.matchWinner) {
     guard++;
     const rem = dt - t;
     // 子步長依當下「球相對球拍速度」動態縮放，確保任一子步相對位移不超過 MAX_SUBSTEP_REL_DIST
@@ -1030,10 +1030,9 @@ function integrateMotion(world, m1Move, m2Move, dt, antiStuck, events) {
       b.squash = Math.max(0, b.squash - subDt * 6.5);
       const savedMain = world.puck;
       world.puck = b;
-      if (b.spawnProtectT <= 0) {
-        resolveMalletContact(world, b, world.p1, 1, m1S.x, m1S.y, events);
-        resolveMalletContact(world, b, world.p2, 2, m2S.x, m2S.y, events);
-      }
+      // 球拍與球永遠做碰撞判定（重生保護只豁免球與球之間的彈跳，不豁免球拍）
+      resolveMalletContact(world, b, world.p1, 1, m1S.x, m1S.y, events);
+      resolveMalletContact(world, b, world.p2, 2, m2S.x, m2S.y, events);
       collideGoalPosts(world, events);
       collideWalls(world, events);
       if (b.spawnProtectT <= 0) {
@@ -5151,6 +5150,36 @@ function attractFrame(rawDt) {
   if (res.events.length > 0) dispatchFx(res.events, true, false);
   if (res.goalScorer) attractReset = 0.85;
 }
+/* 顯示層防穿透：加入者畫面上的球拍不可越過目前畫面上的球（網路延遲造成的視覺穿透）。
+   球拍停在球的外緣，方向沿用球拍「來時」的方向。 */
+function keepMalletOutsideBall(m, seat, fromX, fromY, b) {
+  if (!b || b.dead) return;
+  const minD = MALLET_R + PUCK_R;
+  const dx = m.x - b.x;
+  const dy = m.y - b.y;
+  const d = Math.hypot(dx, dy);
+  if (d >= minD) return;
+  let ux = fromX - b.x;
+  let uy = fromY - b.y;
+  let ul = Math.hypot(ux, uy);
+  if (ul < 1e-3) { ux = dx; uy = dy; ul = d; }
+  if (ul < 1e-3) { ux = 0; uy = seat === 1 ? 1 : -1; ul = 1; }
+  const p = clampMalletPos(b.x + (ux / ul) * minD, b.y + (uy / ul) * minD, seat);
+  m.x = p.x;
+  m.y = p.y;
+}
+/* 顯示層防穿透：球若被（對手或自己的）球拍覆蓋，把球推到球拍外緣 */
+function keepBallOutsideMallet(b, m) {
+  if (!b || b.dead) return;
+  const minD = MALLET_R + PUCK_R;
+  const dx = b.x - m.x;
+  const dy = b.y - m.y;
+  const d = Math.hypot(dx, dy);
+  if (d >= minD) return;
+  const nx = d > 0.001 ? dx / d : 0;
+  const ny = d > 0.001 ? dy / d : -1;
+  projectOutsideMallet(b, m, minD, nx, ny);
+}
 /* 加入者（P2）：自己的手把本地即時移動，球與對手依房主封包內插 */
 function guestFrame(rawDt, now) {
   const myMallet = world.p2;
@@ -5164,17 +5193,22 @@ function guestFrame(rawDt, now) {
     const target = computeHumanTarget(2, rawDt);
     if (target) {
       const cl = clampMalletPos(target.x, target.y, 2);
-      myMallet.vx = rawDt > 0 ? (cl.x - myMallet.x) / rawDt : 0;
-      myMallet.vy = rawDt > 0 ? (cl.y - myMallet.y) / rawDt : 0;
+      const fromX = myMallet.x;
+      const fromY = myMallet.y;
       myMallet.x = cl.x;
       myMallet.y = cl.y;
+      // 手速追得上，但不穿過畫面上的球
+      keepMalletOutsideBall(myMallet, 2, fromX, fromY, world.puck);
+      if (world.extra) for (const b of world.extra) keepMalletOutsideBall(myMallet, 2, fromX, fromY, b);
+      myMallet.vx = rawDt > 0 ? (myMallet.x - fromX) / rawDt : 0;
+      myMallet.vy = rawDt > 0 ? (myMallet.y - fromY) / rawDt : 0;
     }
     sendGuestInput(now, myMallet.x, myMallet.y);
   }
   const pkt = net.remoteState;
   if (!pkt) return;
   const age = clamp((now - net.remoteReceivedAt) / 1000, 0, 0.06);
-  const oppBlend = 1 - Math.exp(-42 * rawDt);
+  const oppBlend = 1 - Math.exp(-90 * rawDt); // 對手球拍快速跟上房主封包，減少「球拍慢半拍」
   const clampedOpp = clampMalletPos(
     oppMallet.x + (pkt.m1x + pkt.m1vx * age * 0.45 - oppMallet.x) * oppBlend,
     oppMallet.y + (pkt.m1y + pkt.m1vy * age * 0.45 - oppMallet.y) * oppBlend,
@@ -5201,6 +5235,15 @@ function guestFrame(rawDt, now) {
   world.puck.angle = pkt.pa;
   world.puck.lastHitSeat = pkt.plh;
   applyExtraPacket(world, pkt, null, rawDt, age);
+  // 球不可出現在任一球拍內部（對手球拍與自己的球拍都檢查）
+  keepBallOutsideMallet(world.puck, oppMallet);
+  keepBallOutsideMallet(world.puck, myMallet);
+  if (world.extra) {
+    for (const b of world.extra) {
+      keepBallOutsideMallet(b, oppMallet);
+      keepBallOutsideMallet(b, myMallet);
+    }
+  }
 }
 let lastTime = performance.now();
 function frame(now) {
